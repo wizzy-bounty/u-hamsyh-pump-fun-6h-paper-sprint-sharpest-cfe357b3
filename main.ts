@@ -144,11 +144,11 @@ await runBot({
     // Entries: fresh launches that pass the rug filter. Core tier first
     // (deep reserve, full stake); filler tier only while the coin count is
     // still short of the guardrail with headroom.
-    const elapsed = slot - firstSlot;
+    const elapsedSlots = slot - firstSlot;
     let fillerBar = FILLER_RESERVE_SOL;
     if (boughtCoins.size < 20) {
       for (const [afterSlots, bar] of PACE_STEPS) {
-        if (elapsed > afterSlots) {
+        if (elapsedSlots > afterSlots) {
           fillerBar = bar;
           break;
         }
