@@ -21,24 +21,33 @@ import type { OrderInput } from './vendor/makefun-bot.ts';
 
 const SOL = Number(LAMPORTS_PER_SOL);
 
-// Entry bar.
+// Entry bar, two tiers. Core launches (deep reserve) get the full stake;
+// filler launches get a small stake and exist mainly to keep the 20-coin
+// round-trip guardrail reachable inside a short final window. A dev-window
+// sweep showed reserve depth is the strongest filter: launches under ~5 SOL
+// of real reserve lose money after fees, launches over ~8 SOL pay.
 const MAX_AGE_SLOTS = 3; // only snipe launches this fresh
-const MIN_RESERVE_SOL = 4; // real SOL already in the curve
+const CORE_RESERVE_SOL = 8; // real SOL already in the curve, core tier
+const FILLER_RESERVE_SOL = 3; // filler tier bar
 const MAX_OUTSIDE_BUYERS = 2; // crowd limit at entry
-const MAX_DEV_BUY_SOL = 2.5; // creator buy above this smells like a setup
+const MAX_DEV_BUY_SOL = 1; // creator buy above this smells like a setup
 const STAKE_SOL = 0.12;
+const FILLER_STAKE_SOL = 0.025;
+const FILLER_COIN_CAP = 24; // stop filler buys once this many coins bought
 
 // Exit rules.
 const TAKE_PROFIT = 0.15;
 const STOP_LOSS = -0.18;
 const MAX_HOLD_SLOTS = 25;
 
-// Guardrail pacing: if fewer than this many distinct coins have been bought
-// after this many batches, relax the reserve bar so the 20-coin minimum
-// stays reachable in a quiet final window.
-const PACE_BATCHES = 4000;
-const PACE_COINS = 12;
-const RELAXED_RESERVE_SOL = 1.5;
+// Guardrail pacing: the final window is 6 hours (~54k slots). If the coin
+// count is behind pace as slots pass, the filler bar drops in steps so the
+// 20-coin minimum stays reachable even in a quiet window.
+const PACE_STEPS: ReadonlyArray<readonly [number, number]> = [
+  [36000, 1.2], // after ~4h, take almost any filtered launch as filler
+  [18000, 2], // after ~2h
+  [9000, 2.5], // after ~1h
+];
 
 interface Launch {
   bornSlot: number;
@@ -59,6 +68,7 @@ const launches = new Map<string, Launch>();
 const holdings = new Map<string, Holding>();
 const boughtCoins = new Set<string>();
 let batchesSeen = 0;
+let firstSlot = -1;
 
 function solOf(lamports: string): number {
   return Number(BigInt(lamports)) / SOL;
@@ -69,6 +79,7 @@ await runBot({
     batchesSeen += 1;
     const orders: OrderInput[] = [];
     const slot = batch.slot;
+    if (firstSlot < 0) firstSlot = slot;
 
     // Fold this batch's events into the launch tracker.
     for (const e of batch.events) {
@@ -130,11 +141,19 @@ await runBot({
       }
     }
 
-    // Entries: fresh launches that pass the rug filter.
-    const reserveBar =
-      batchesSeen > PACE_BATCHES && boughtCoins.size < PACE_COINS
-        ? RELAXED_RESERVE_SOL
-        : MIN_RESERVE_SOL;
+    // Entries: fresh launches that pass the rug filter. Core tier first
+    // (deep reserve, full stake); filler tier only while the coin count is
+    // still short of the guardrail with headroom.
+    const elapsed = slot - firstSlot;
+    let fillerBar = FILLER_RESERVE_SOL;
+    if (boughtCoins.size < 20) {
+      for (const [afterSlots, bar] of PACE_STEPS) {
+        if (elapsed > afterSlots) {
+          fillerBar = bar;
+          break;
+        }
+      }
+    }
     let committed = state.committedPositionCount();
     for (const [mint, l] of launches) {
       if (committed >= state.hello.caps.max_open_positions) break;
@@ -143,9 +162,10 @@ await runBot({
       if (l.creatorSold) continue;
       if (l.devBuySol > MAX_DEV_BUY_SOL) continue;
       if (l.outsideBuyers.size > MAX_OUTSIDE_BUYERS) continue;
-      if (l.reserveSol < reserveBar) continue;
+      const core = l.reserveSol >= CORE_RESERVE_SOL;
+      if (!core && (boughtCoins.size >= FILLER_COIN_CAP || l.reserveSol < fillerBar)) continue;
       const capSol = Number(state.maxBuyLamports(mint)) / SOL;
-      const stake = Math.min(STAKE_SOL, capSol * 0.95);
+      const stake = Math.min(core ? STAKE_SOL : FILLER_STAKE_SOL, capSol * 0.95);
       if (stake < 0.011) continue; // below the round-trip guardrail size
       if (Number(state.freeCashLamports()) / SOL < stake + 0.01) continue;
       l.tried = true;
